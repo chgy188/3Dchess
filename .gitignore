@@ -1,2 +1,8 @@
 node_modules/
 .pw/
+
+serve.log
+serve.err.log
+*.log
+screenshots/
+

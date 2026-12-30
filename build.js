@@ -19,6 +19,14 @@ function addAddon(rel) {
 for (const f of ['main.js', 'models.js', 'audio.js', 'net.js', 'board2d.js']) {
   mods['app/' + f] = read(path.join(S, f)).replace(/from\s+['"]\.\/([^'"]+)['"]/g, (m, s) => `from 'app/${s}'`);
 }
+// recorded sfx: embedded as base64 data URIs so index.html stays a single self-contained file (see assets/sfx/README.md)
+const CLIPS = {};
+for (const [name, files] of Object.entries({ scream: ['scream_a.mp3', 'scream_b.mp3'], ack: ['ack.mp3'], order: ['order.mp3'],
+  ack_rook: ['ack_rook.mp3'], ack_knight: ['ack_knight.mp3'], ack_cannon: ['ack_cannon.mp3'], ack_pawn: ['ack_pawn.mp3'], ack_guard: ['ack_guard.mp3'], ack_elephant: ['ack_elephant.mp3'],
+  horn: ['horn_a.mp3', 'horn_b.mp3'], drum_call: ['drum_call.mp3'], drum_roll: ['drum_roll.mp3'], drum_hit: ['drum_hit.mp3'] })) {
+  CLIPS[name] = files.map((f) => 'data:audio/mpeg;base64,' + fs.readFileSync(path.join(ROOT, 'assets', 'sfx', f)).toString('base64'));
+}
+mods['app/sfxdata.js'] = 'export const CLIPS = ' + JSON.stringify(CLIPS) + ';\n';
 const bootstrap = `(function(){var map={imports:{}};document.querySelectorAll('script[data-mod]').forEach(function(s){map.imports[s.dataset.mod]=URL.createObjectURL(new Blob([s.textContent],{type:'text/javascript'}));});
 var im=document.createElement('script');im.type='importmap';im.textContent=JSON.stringify(map);document.head.appendChild(im);
 var m=document.createElement('script');m.type='module';m.textContent="import 'app/main.js';";m.onerror=function(){document.getElementById('loading').textContent='加载失败，请使用新版 Chrome / Edge / Safari / Firefox';};document.body.appendChild(m);

@@ -5,7 +5,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { createPiece, buildBattlefield, heightAt, updateFlag, SK, MAT, PAL, labelTexture, NAMES } from './models.js';
+import { createPiece, buildBattlefield, heightAt, updateFlag, setOutlineWidth, SK, MAT, PAL, labelTexture, NAMES } from './models.js';
 import { Sfx } from './audio.js';
 import { HybridTransport, newRoomCode, normalizeRoomCode, errorText } from './net.js';
 import { createBoard2D } from './board2d.js';
@@ -40,8 +40,8 @@ if (renderer) {
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.1, 200);
 const controls = new OrbitControls(camera, canvas);
-controls.enableDamping = true; controls.dampingFactor = 0.08; controls.minDistance = 6; controls.maxDistance = 30;
-controls.maxPolarAngle = 1.32; controls.minPolarAngle = 0.0; controls.enablePan = true; controls.screenSpacePanning = false; controls.panSpeed = 0.6;
+controls.enableDamping = true; controls.dampingFactor = 0.08; controls.minDistance = 6; controls.maxDistance = 20;
+controls.maxPolarAngle = 1.05; controls.minPolarAngle = 0.0; controls.enablePan = true; controls.screenSpacePanning = false; controls.panSpeed = 0.6;
 controls.target.set(0, 0, 0.4);
 const rt = new THREE.WebGLRenderTarget(innerWidth * DPR, innerHeight * DPR, { type: THREE.HalfFloatType, samples: 4 });
 const composer = renderer ? new EffectComposer(renderer, rt) : null;
@@ -51,8 +51,13 @@ if (composer) { composer.addPass(new RenderPass(scene, camera)); composer.addPas
 const hemi = new THREE.HemisphereLight('#e8f0ff', '#b39a72', 1.1); scene.add(hemi);
 const sun = new THREE.DirectionalLight('#fff1d6', 2.4); sun.castShadow = true;
 sun.shadow.mapSize.set(isMobile ? 1024 : 2048, isMobile ? 1024 : 2048); const sc = sun.shadow.camera; sc.left = -7.5; sc.right = 7.5; sc.top = 7.5; sc.bottom = -7.5; sc.near = 1; sc.far = 40;
-sun.shadow.bias = -0.0006; sun.shadow.normalBias = 0.025; sun.shadow.radius = 3;
+sun.shadow.bias = -0.0006; sun.shadow.normalBias = 0.025; sun.shadow.radius = 5.5;
 scene.add(sun, sun.target);
+// cold rim/back light: opposite the sun, camera-side, so metal edges and silhouettes separate from the
+// sand. Cheap (no shadow) but it is what makes the PBR pieces read as three-dimensional.
+const rim = new THREE.DirectionalLight('#9fc4ff', 0.35); rim.position.set(-8, 7, -11); scene.add(rim);
+// slimmer ink outline: at 0.0105 the hull swallowed the PBR shading and pushed the pieces back to flat toon
+setOutlineWidth(0.008);
 const field = MODE2D ? null : buildBattlefield(scene);
 
 // ============ lighting presets ============
@@ -62,25 +67,52 @@ function gradTex(top, bottom, stars) {
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
 const PRESETS = {
-  morning: { name: '晨光', bg: ['#a9cbe0', '#efe6d2'], hemi: ['#eef4ff', '#b49c74', 1.15], sun: ['#fff0d2', 2.5, [-7, 13, 9]], fire: 0.6, water: 1.0, bloom: 0.28, exp: 1.0, fog: '#e7e0cf' },
-  dusk: { name: '黄昏', bg: ['#f0a066', '#5d4468'], hemi: ['#ffc8a0', '#4a3450', 0.8], sun: ['#ff9248', 2.4, [10, 5.5, -3]], fire: 2.5, water: 0.85, bloom: 0.45, exp: 1.05, fog: '#b97a66' },
-  night: { name: '夜战', bg: ['#0b1222', '#22314a'], hemi: ['#5a70a0', '#181218', 0.5], sun: ['#a9bcff', 0.75, [6, 12, -7]], fire: 6, water: 0.5, bloom: 0.9, exp: 1.15, fog: '#121a2a' },
+  morning: { name: '晨光', bg: ['#a9cbe0', '#efe6d2'], hemi: ['#eef4ff', '#b49c74', 1.15], sun: ['#fff0d2', 2.5, [-7, 13, 9]], fire: 0.6, water: 1.0, bloom: 0.28, exp: 1.0, fog: '#e7e0cf', env: 0.42, rim: 0.22, rimC: '#a8c8ff' },
+  dusk: { name: '黄昏', bg: ['#f0a066', '#5d4468'], hemi: ['#ffc8a0', '#4a3450', 0.8], sun: ['#ff9248', 2.4, [10, 5.5, -3]], fire: 2.5, water: 0.85, bloom: 0.45, exp: 1.05, fog: '#b97a66', env: 0.4, rim: 0.3, rimC: '#7f9fe0' },
+  night: { name: '夜战', bg: ['#0b1222', '#22314a'], hemi: ['#5a70a0', '#181218', 0.5], sun: ['#a9bcff', 0.75, [6, 12, -7]], fire: 6, water: 0.5, bloom: 0.9, exp: 1.15, fog: '#121a2a', env: 0.3, rim: 0.42, rimC: '#6f8fd0' },
 };
+// ---- IBL: a tinted sky sphere + a bright quad where the sun is, run through PMREM, cached per preset ----
+// Terrain keeps the toon look; this only feeds MAT.unit (pieces), so their metal and lacquer pick up a
+// believable sky/ground reflection instead of reading flat.
+const pmrem = renderer ? new THREE.PMREMGenerator(renderer) : null;
+const envCache = new Map();
+function envFor(p, key) {
+  if (!pmrem) return null;
+  if (envCache.has(key)) return envCache.get(key);
+  const s = new THREE.Scene();
+  const sky = new THREE.Mesh(new THREE.SphereGeometry(24, 24, 16),
+    new THREE.MeshBasicMaterial({ map: gradTex(p.bg[0], p.bg[1]), side: THREE.BackSide, toneMapped: false }));
+  s.add(sky);
+  const glow = new THREE.Mesh(new THREE.CircleGeometry(4.5, 20),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(p.sun[0]).multiplyScalar(2.2), toneMapped: false }));
+  glow.position.set(...p.sun[2]).setLength(18); glow.lookAt(0, 0, 0); s.add(glow);
+  const bounce = new THREE.Mesh(new THREE.CircleGeometry(9, 24),
+    new THREE.MeshBasicMaterial({ color: '#cbb083', toneMapped: false }));
+  bounce.position.y = -6; bounce.rotation.x = Math.PI / 2; s.add(bounce);
+  const tex = pmrem.fromScene(s, 0.03).texture;
+  s.traverse((o) => { o.geometry && o.geometry.dispose(); if (o.material) { o.material.map && o.material.map.dispose(); o.material.dispose(); } });
+  envCache.set(key, tex); return tex;
+}
 const view = { light: localStorage.getItem('xqbf-light') || 'morning', sketch: false, mode2d: false, labels: false, side: RED };
 function applyLight() {
   const p = PRESETS[view.light] || PRESETS.morning;
   if (MODE2D) { document.body.dataset.light = 'morning'; return; }
   if (view.sketch) {
     scene.background = new THREE.Color('#f5f3ec'); hemi.color.set('#ffffff'); hemi.groundColor.set('#d8d4ca'); hemi.intensity = 1.25;
+    // standard-material pieces read brighter than toon under the same lights; keep them in the hatch band
     sun.color.set('#ffffff'); sun.intensity = 2.0; sun.position.set(-6, 13, 8); renderer.toneMapping = THREE.NoToneMapping; bloom.enabled = false;
+    scene.environment = null; rim.intensity = 0;
     field.lights.forEach((l) => (l.intensity = 0)); field.colorOnly.forEach((o) => (o.visible = false)); field.water.uniforms.uLight.value = 1;
     field.riverText.material.color.setRGB(0.12, 0.1, 0.08); scene.fog = null;
   } else {
     scene.background = gradTex(p.bg[0], p.bg[1]); hemi.color.set(p.hemi[0]); hemi.groundColor.set(p.hemi[1]); hemi.intensity = p.hemi[2];
     sun.color.set(p.sun[0]); sun.intensity = p.sun[1]; sun.position.set(...p.sun[2]); renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = p.exp;
     bloom.enabled = true; bloom.strength = p.bloom; field.lights.forEach((l) => (l.intensity = p.fire)); field.colorOnly.forEach((o) => (o.visible = true));
+    const env = envFor(p, view.light);
+    if (env) { scene.environment = env; scene.environmentIntensity = p.env; }
+    rim.color.set(p.rimC); rim.intensity = p.rim;
     field.water.uniforms.uLight.value = p.water; field.riverText.material.color.setRGB(1, 1, 1);
-    scene.fog = new THREE.Fog(p.fog, 70, 160);
+    scene.fog = new THREE.Fog(p.fog, 40, 175); // picks up the foothills first, then hauls the far ring into the haze
   }
   SK.uSketch.value = view.sketch ? 1 : 0;
   MAT.outline.color.set(view.sketch ? '#1c1712' : view.light === 'night' ? '#0c0a10' : '#2a1a10');
@@ -163,11 +195,13 @@ const hintArrow = new THREE.Group(); scene.add(hintArrow);
 
 // ============ pieces ============
 const sqPos = (sq, y = 0) => new THREE.Vector3((sq % 9) - 4, y, ((sq / 9) | 0) - 4.5);
+const _qTmp = new THREE.Quaternion(), _eTmp = new THREE.Euler(); // idle head turn scratch (no allocation per frame)
 let pieces = new Array(90).fill(null);
 const allPieces = new Set();
 function spawn(code, sq) {
   const p = createPiece(code); p.sq = sq; const v = sqPos(sq); p.root.position.set(v.x, heightAt(v.x, v.z), v.z);
-  p.baseYaw = p.side > 0 ? 0 : Math.PI; p.disc.rotation.y = view.side > 0 ? 0 : Math.PI;
+  p.baseYaw = p.side > 0 ? 0 : Math.PI;
+  p.baseScale = p.holder.scale.x; p.baseY = p.holder.position.y;
   p.root.userData.piece = p; p.hit.userData.piece = p; scene.add(p.root); allPieces.add(p);
   p.label = new THREE.Sprite(new THREE.SpriteMaterial({ map: labelTexture(p.side, NAMES[p.side][p.type]), depthTest: false, transparent: true })); p.label.scale.set(0.62, 0.62, 1); p.label.position.y = 1.0; p.label.renderOrder = 10; p.label.visible = view.labels; p.root.add(p.label);
   p.idle = Math.random() * 6;
@@ -177,12 +211,14 @@ function removePiece(p) { scene.remove(p.root); allPieces.delete(p); p.root.trav
 function setupPieces() {
   if (MODE2D) { board2d.reset(); return; }
   for (const p of [...allPieces]) removePiece(p);
+  clearBodies();
   pieces = new Array(90).fill(null);
   for (let s = 0; s < 90; s++) { const c = game.pos.board[s]; if (c) pieces[s] = spawn(c, s); }
 }
 // diff-sync visuals to the position (used by undo / load / network sync)
 async function syncPieces(animated = true) {
   if (MODE2D) return board2d.sync(animated);
+  clearBodies(); // undo / load / net sync rebuild the position: bodies on the sand would no longer match it
   const want = game.pos.board, next = new Array(90).fill(null), pool = [];
   for (let s = 0; s < 90; s++) { const p = pieces[s]; if (!p) continue; if (want[s] === p.code) next[s] = p; else pool.push(p); }
   const jobs = [];
@@ -206,17 +242,143 @@ function setFade(p, a) {
 }
 function fadeOut(p, dur) { return tween(dur, (k) => setFade(p, 1 - k)); }
 
+// ============ corpses & blood ============
+// A captured piece is not faded out any more: it topples, slides off the square and stays on the sand in a pool
+// of blood. Corpses live outside `allPieces` (so no idle breathing, no selection glow, no hit proxy) and are swept
+// away by any position rebuild (new game / undo / net sync).
+const corpses = [], bloods = [];
+let bloodTex = null;
+function bloodTexture() {
+  if (bloodTex) return bloodTex;
+  const S = 128, c = document.createElement('canvas'); c.width = c.height = S; const x = c.getContext('2d');
+  x.clearRect(0, 0, S, S);
+  const blob = (cx, cy, r, a) => { x.fillStyle = 'rgba(96,10,10,' + a + ')'; x.beginPath(); x.ellipse(cx, cy, r, r * (0.72 + Math.random() * 0.3), Math.random() * 3, 0, Math.PI * 2); x.fill(); };
+  for (let i = 0; i < 30; i++) { const ang = Math.random() * Math.PI * 2, rad = Math.pow(Math.random(), 1.6) * 46; blob(64 + Math.cos(ang) * rad, 64 + Math.sin(ang) * rad * 0.85, 9 + Math.random() * 16, 0.55 + Math.random() * 0.35); }
+  for (let i = 0; i < 22; i++) { const ang = Math.random() * Math.PI * 2, rad = 40 + Math.random() * 26; blob(64 + Math.cos(ang) * rad, 64 + Math.sin(ang) * rad * 0.85, 1.5 + Math.random() * 4, 0.35 + Math.random() * 0.4); }
+  x.fillStyle = 'rgba(48,6,6,0.75)'; x.beginPath(); x.ellipse(64, 64, 22, 18, 0.4, 0, Math.PI * 2); x.fill(); // thick centre
+  bloodTex = new THREE.CanvasTexture(c); bloodTex.colorSpace = THREE.SRGBColorSpace;
+  return bloodTex;
+}
+function spawnBlood(at, scale = 1) {
+  const g = new THREE.PlaneGeometry(0.88 * scale, 0.88 * scale); g.rotateX(-Math.PI / 2);
+  const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ map: bloodTexture(), transparent: true, depthWrite: false, opacity: 0 }));
+  m.position.set(at.x, heightAt(at.x, at.z) + 0.008, at.z); m.rotation.y = Math.random() * Math.PI * 2; m.renderOrder = 3;
+  scene.add(m); bloods.push(m);
+  tween(0.55, (k) => { m.material.opacity = 0.96 * k; }, ease.out);
+  return m;
+}
+function clearBodies() {
+  captureCineAbort(); // the board is about to jump (undo / load / net sync): drop any near-field shot
+  for (const p of allPieces) if (p.brace) { p.brace = null; poseReset(p); p.holder.rotation.y = p.baseYaw; } // and any raised guard
+  for (const v of corpses) { scene.remove(v.root); v.root.traverse((o) => { if (o.userData.fadeMat) o.material.dispose(); }); }
+  corpses.length = 0;
+  for (const b of bloods) { scene.remove(b); b.geometry.dispose(); b.material.dispose(); }
+  bloods.length = 0;
+}
+
 // ============ piece animation ============
 const yawTo = (dx, dz) => Math.atan2(-dx, -dz);
 function angDiff(a, b) { let d = b - a; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; }
 function turn(p, yaw, dur = 0.18) { const a0 = p.holder.rotation.y, d = angDiff(a0, yaw); if (Math.abs(d) < 0.01) return Promise.resolve(); return tween(dur * Math.min(1.6, 0.5 + Math.abs(d) / 2), (k) => (p.holder.rotation.y = a0 + d * k)); }
 function poseReset(p) {
-  const P = p.parts;
-  for (const n of ['legL', 'legR']) if (P[n]) P[n].rotation.x = 0;
-  if (P.legs) P.legs.forEach((l) => (l.rotation.x = 0));
-  if (P.upper) P.upper.position.y = 0.24;
+  const P = p.parts, R = p.rest || {};
+  const legRest = (n, d) => { if (P[n]) P[n].rotation.x = R[n] != null ? R[n] : d; };
+  legRest('legL', 0); legRest('legR', 0); legRest('shinL', -0.85); legRest('shinR', -0.85);
+  legRest('footL', 0); legRest('footR', 0);
+  if (P.legs && R.legs) P.legs.forEach((l, i) => (l.rotation.x = R.legs[i] != null ? R.legs[i] : 0));
+  if (P.upper) { P.upper.position.y = R.upperY != null ? R.upperY : 0.24; P.upper.rotation.set(R.upperX != null ? R.upperX : 0, R.upperRy || 0, R.upperRz || 0); }
+  if (P.armL && R.armL != null) P.armL.rotation.x = R.armL;
+  if (P.armR && R.armR != null) P.armR.rotation.x = R.armR;
   if (P.ele) { P.ele.rotation.x = 0; P.ele.position.y = 0; }
   if (P.mount) { P.mount.rotation.x = 0; P.mount.position.y = 0; }
+  if (P.cape) P.cape.rotation.x = R.cape != null ? R.cape : 0.12;
+  const s = p.baseScale || p.holder.scale.x;
+  p.holder.position.set(0, p.baseY, 0); p.holder.scale.set(s, s, s); p.holder.rotation.set(0, p.holder.rotation.y, 0);
+}
+// ============ victim braces ============
+// A piece that is about to be taken does not stand there waiting to die. As soon as the capture starts it squares
+// up to the attacker: turns to face him, gives a little ground, brings its weapon up across the body and rocks on
+// the back foot, trembling harder the longer the attacker takes to arrive. KillPiece() releases the guard at the
+// instant of impact and the existing flinch → topple takes over from there.
+// The pose is written every frame (not from a tween) so it can be released in the middle of its own arc.
+// Per-piece-type guard cover: [rotation.x delta, jitter amplitude]. Humanoids bring their weapon up, riders rein
+// the horse back and lift the halberd, the elephant rears and throws its trunk up, the chariot/trebuchet rock on
+// their wheels while the crew ducks in, and the general plants the token. Every key is optional — bracePose only
+// touches parts the piece actually has, so one table covers all seven silhouettes.
+const BRACE_FX = {
+  armR: [-0.8, 0.05], weapon: [0.22, 0.03], token: [0.12, 0.02], upper: [-0.1, 0.05],
+  rider: [-0.06, 0.02], mount: [0.14, 0.015], neck: [-0.18, 0.03],
+  ele: [-0.1, 0.012], trunk: [-0.24, 0.05], howdah: [-0.02, 0.008],
+  cart: [0.14, 0.02], ballista: [-0.14, 0.025], archer: [0.3, 0.04],
+  frame: [0.12, 0.02], arm: [-0.18, 0.03], cw: [-0.12, 0.02],
+};
+// what the loser throws at the attacker on each fend-off beat, on top of the held guard: the pike/sabre snaps
+// forward, the horse tosses its head, the elephant swings its trunk, the crews lean out. Same rule as above —
+// missing parts are simply skipped.
+const FEND_FX = {
+  armR: -0.34, weapon: -0.26, trunk: 0.2, neck: 0.12, rider: 0.05,
+  archer: -0.16, ballista: 0.08, cw: -0.12, frame: 0.05, ele: 0.05,
+};
+const BRACE_KEYS = Object.keys(BRACE_FX);
+function braceStart(v, dir) {
+  if (!v || !v.holder || !v.parts || v.brace) return;
+  const P = v.parts, b = { t0: simTime, ph: Math.random() * 6.28, yaw0: v.holder.rotation.y, yaw: yawTo(-dir.x, -dir.z), a: {}, hz0: v.holder.position.z, hx0: v.holder.rotation.x, hx0x: v.holder.position.x };
+  for (const n of BRACE_KEYS) if (P[n]) b.a[n] = { x: P[n].rotation.x, z: P[n].rotation.z };
+  // show the articulated rig, not the merged static copy: the guard lives on the arm/weapon/mount pivots, and the
+  // parked copy is a fossilised bake — leaving it up is exactly what made the loser look frozen (it did not move)
+  if (v.articulate) v.articulate(true);
+  v.brace = b;
+}
+function bracePose(p) {
+  const b = p.brace, P = p.parts, bt = simTime - b.t0;
+  const sq = ease.out(Math.min(1, bt / 0.26));      // square up
+  const j = Math.sin(bt * 7.4 + b.ph), j2 = Math.sin(bt * 3.1 + b.ph * 2);
+  const press = ease.out(Math.min(1, bt / 0.42));    // settle into the guard
+  const tremble = 0.45 + 0.55 * Math.min(1, bt / 1.2); // and shiver harder the longer it has to hold
+  // fend-off beats: a guard that merely holds still reads as a statue, so every ~1.15 s the loser throws the guard
+  // out at the attacker and takes it back — that is the "still fighting" the eye is looking for between the blows.
+  const beat = (bt * 0.87 + b.ph * 0.16) % 1, hold = bt > 0.42 ? 1 : 0;
+  const fend = (0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, beat / 0.62))) * hold;
+  // whole-body lean away from the blow, before any part-specific cover: this is what makes every silhouette —
+  // horse, tower, trebuchet, elephant, general — read as resisting even where it has no arms to raise
+  p.holder.rotation.x = b.hx0 - (0.09 + 0.04 * Math.sin(bt * 2.3 + b.ph)) * press + j2 * 0.012 * tremble;
+  p.holder.rotation.y = b.yaw0 + angDiff(b.yaw0, b.yaw) * sq + (j2 * 0.03 + fend * 0.1) * tremble;
+  for (const n of BRACE_KEYS) {
+    const part = P[n], a = b.a[n]; if (!part || !a) continue;
+    const [dx, jit] = BRACE_FX[n], fd = FEND_FX[n] || 0;
+    part.rotation.x = a.x + dx * press + fd * fend * tremble + j * jit * tremble;
+  }
+  if (P.upper && b.a.upper) P.upper.rotation.z = b.a.upper.z + j2 * 0.06 * tremble - fend * 0.05;
+  // give ground down the file, then lean back in on each fend-off; sideways weight shuffles the whole time
+  p.holder.position.z = b.hz0 + (0.05 + j2 * 0.012) * press - fend * 0.045 * tremble;
+  p.holder.position.x = b.hx0x + Math.sin(bt * 1.7 + b.ph) * 0.014 * press;
+}
+function braceStop(v) {
+  if (!v || !v.brace) return Promise.resolve();
+  const b = v.brace; v.brace = null;                 // stop the per-frame writer first, then blend the guard away
+  const P = v.parts, cur = {}, tgt = {};
+  for (const n of BRACE_KEYS) if (P[n] && b.a[n]) { cur[n] = [P[n].rotation.x, P[n].rotation.z]; tgt[n] = b.a[n]; }
+  const hz = v.holder.position.z, hz0 = b.hz0, hx = v.holder.rotation.x, hxx = v.holder.position.x;
+  return tween(0.09, (k) => {
+    for (const n in cur) { P[n].rotation.x = cur[n][0] + (tgt[n].x - cur[n][0]) * k; P[n].rotation.z = cur[n][1] + (tgt[n].z - cur[n][1]) * k; }
+    v.holder.position.z = hz + (hz0 - hz) * k;
+    v.holder.position.x = hxx + (b.hx0x - hxx) * k;
+    v.holder.rotation.x = hx + (b.hx0 - hx) * k;
+  }, ease.out).then(() => { if (v.articulate) v.articulate(false); }); // the guard is down: back to the parked copy
+}
+// weight: dip and lean back before setting off, so the move starts from a loaded stance
+function anticipate(p, dur = 0.12) {
+  const up = p.parts.upper, y0 = up ? up.position.y : 0;
+  return tween(dur, (k) => {
+    const f = k < 0.85 ? ease.out(k / 0.85) : (1 - k) / 0.15;
+    p.holder.position.z = 0.05 * f; p.holder.position.y = p.baseY - 0.022 * f;
+    if (up) { up.position.y = y0 - 0.018 * f; up.rotation.x = -0.14 * f; }
+  }, ease.linear).then(() => { p.holder.position.z = 0; if (up) up.rotation.x = 0; });
+}
+// weight: compress on the landing frame, then rebound — rides the holder so the disc stays planted
+function land(p, amt = 0.055) {
+  const s = p.baseScale || p.holder.scale.x;
+  return tween(0.18, (k) => { const a = Math.sin(k * Math.PI) * (1 - k * 0.5); p.holder.scale.set(s, s * (1 - amt * a), s); }, ease.linear);
 }
 function gait(p, phase, amp = 1) { // procedural locomotion per unit type
   const P = p.parts, s = Math.sin(phase), c = Math.cos(phase);
@@ -227,31 +389,144 @@ function gait(p, phase, amp = 1) { // procedural locomotion per unit type
     if (P.mount) { P.mount.position.y = Math.abs(c) * 0.04 * amp; P.mount.rotation.x = s * 0.06 * amp; }
     if (P.horse && p.type === 5) P.horse.position.y = Math.abs(c) * 0.03 * amp;
     if (P.ele) P.ele.position.y = Math.abs(s) * 0.02 * amp;
+    p.holder.position.y = p.baseY + Math.abs(c) * 0.006 * amp;
   }
-  if (P.legL && p.type !== 4) { P.legL.rotation.x = s * 0.55 * amp; P.legR.rotation.x = -s * 0.55 * amp; if (P.upper) P.upper.position.y = 0.24 + Math.abs(c) * 0.012 * amp; if (P.armL) P.armL.rotation.x = -s * 0.35 * amp; }
+  if (P.legL && p.type !== 4) {
+    const R = p.rest || {};
+    if (p.type === 7 || p.type === 2) { // 兵/卒, 仕/士: full walk cycle — hip swing, knee lift, counter-rotating arms
+      const stride = (p.type === 7 ? 0.68 : 0.5) * amp, lift = 0.58 * amp; // 兵/卒 take longer, flatter steps out of the crouch
+      const thL = R.legL || 0, thR = R.legR || 0, knL = R.shinL != null ? R.shinL : -0.85, knR = R.shinR != null ? R.shinR : -0.85;
+      P.legL.rotation.x = thL + s * stride; P.legR.rotation.x = thR - s * stride;
+      // the knee only folds while its leg is swinging through (cos > 0 for L), and straightens at the plant
+      if (P.shinL) P.shinL.rotation.x = knL - Math.max(0, c) * lift;
+      if (P.shinR) P.shinR.rotation.x = knR - Math.max(0, -c) * lift;
+      // ankles: cancel the accumulated thigh + shin angle so the sole stays level, plus a heel-lift push-off
+      if (P.footL) P.footL.rotation.x = -(P.legL.rotation.x + (P.shinL ? P.shinL.rotation.x : 0)) + Math.max(0, s) * 0.3 * amp;
+      if (P.footR) P.footR.rotation.x = -(P.legR.rotation.x + (P.shinR ? P.shinR.rotation.x : 0)) + Math.max(0, -s) * 0.3 * amp;
+      if (P.upper) {
+        P.upper.position.y = (R.upperY != null ? R.upperY : 0.24) + Math.abs(c) * 0.011 * amp;
+        P.upper.rotation.x = (R.upperX != null ? R.upperX : 0) + 0.045 * amp; // chest tips into the stride
+        P.upper.rotation.y = (R.upperRy || 0) + s * 0.09 * amp;                 // shoulders counter-rotate against the hips
+        P.upper.rotation.z = (R.upperRz || 0) - s * 0.028 * amp;
+      }
+      if (P.armL) P.armL.rotation.x = (R.armL || 0) - s * 0.42 * amp;
+      if (P.armR) P.armR.rotation.x = (R.armR || 0) + s * 0.1 * amp;
+      if (P.cape) P.cape.rotation.x = (R.cape != null ? R.cape : 0.12) + s * 0.05 * amp - Math.abs(c) * 0.02 * amp;
+      p.holder.position.y = p.baseY + Math.abs(c) * 0.013 * amp; // body rises over the planted leg, twice per cycle
+      p.holder.rotation.z = s * 0.018 * amp;
+      return;
+    }
+    P.legL.rotation.x = (R.legL || 0) + s * 0.55 * amp; P.legR.rotation.x = (R.legR || 0) - s * 0.55 * amp;
+    if (P.upper) P.upper.position.y = (R.upperY != null ? R.upperY : 0.24) + Math.abs(c) * 0.012 * amp;
+    if (P.armL) P.armL.rotation.x = (R.armL || 0) - s * 0.35 * amp;
+    p.holder.position.y = p.baseY + Math.abs(c) * 0.011 * amp; // step bob: the body rises over the planted leg
+  }
   if (P.wheels) P.wheels.forEach((w) => (w.rotation.x = -phase * 0.9));
+  if (P.cape) P.cape.rotation.x = (p.rest && p.rest.cape != null ? p.rest.cape : 0.12) + s * 0.05 * amp - Math.abs(c) * 0.02 * amp; // secondary motion
 }
 function travel(p, to, dur, opts = {}) { // move root from current to `to` (Vector3) with gait
   const from = p.root.position.clone(), dist = from.distanceTo(to), rate = opts.rate || (p.type === 4 ? 16 : p.type === 3 ? 7 : p.type === 5 || p.type === 6 ? 12 : 11);
-  return tween(dur, (k, raw) => {
+  const walker = opts.arc ? false : (p.type === 7 || p.type === 2); // 兵/卒 and 仕/士 plant their feet audibly
+  let steps = -1;
+  const body = () => tween(dur, (k, raw) => {
     p.root.position.lerpVectors(from, to, k);
     const g = heightAt(p.root.position.x, p.root.position.z);
     p.root.position.y = g + (opts.arc ? Math.sin(k * Math.PI) * opts.arc : 0);
-    gait(p, raw * dist * rate, opts.arc ? 0.4 : 1);
-  }, opts.ease || ease.inOut).then(() => poseReset(p));
+    const phase = raw * dist * (walker ? 8.6 : rate);
+    gait(p, phase, opts.arc ? 0.4 : 1);
+    if (walker) { // one footfall per half cycle, and the tween clock keeps them in step with the legs
+      const n = Math.floor(phase / Math.PI);
+      if (n !== steps) { if (steps >= 0) sfx.play('step', 0); steps = n; }
+    }
+  }, opts.ease || ease.inOut);
+  return (opts.pre === false ? body() : anticipate(p, opts.pre || 0.12).then(body))
+    .then(() => poseReset(p))
+    .then(() => (opts.land === false || opts.arc ? null : land(p, p.type >= 5 ? 0.035 : 0.06)));
 }
-function moveDur(p, dist) { const base = { 1: 0.5, 2: 0.45, 3: 0.75, 4: 0.55, 5: 0.32, 6: 0.42, 7: 0.42 }[p.type]; return Math.min(1.6, base + dist * (p.type === 5 ? 0.11 : p.type === 4 ? 0.12 : 0.16)); }
+function moveDur(p, dist) { const base = { 1: 0.5, 2: 0.55, 3: 0.75, 4: 0.55, 5: 0.32, 6: 0.42, 7: 0.5 }[p.type]; const k = p.type === 2 || p.type === 7 ? 0.2 : p.type === 5 ? 0.11 : p.type === 4 ? 0.12 : 0.16; return Math.min(1.7, base + dist * k); }
 function playMoveSound(p) { const t = p.type; sfx.play(t === 4 ? 'hoof' : t === 5 ? 'roll' : t === 6 ? 'roll' : t === 3 ? 'stomp' : 'step'); if (t === 5) sfx.play('hoof'); }
+
+// The general passes the order: turns to the piece that is about to move, raises the command token and shouts. The
+// `ready` half (turn + token raised + shout) is awaited before the piece sets off; the wave itself runs alongside the
+// move, so a move costs ~0.4 s of ceremony instead of the whole gesture.
+function commandOrder(p) {
+  if (p.type === 1) { sfx.play('order'); return null; }
+  if (MODE2D) { sfx.play('order'); return null; }
+  const gen = [...allPieces].find((q) => q.type === 1 && q.side === p.side);
+  if (!gen) { sfx.play('order'); return null; }
+  const yaw = yawTo(p.root.position.x - gen.root.position.x, p.root.position.z - gen.root.position.z);
+  // the arm is an idle sub-mesh on the parked copy, not the articulated rig, so the gesture drives that group and
+  // parks the idle writer for its duration (`ordering`) — otherwise the two fight over the same quaternion
+  const A = gen.idleParts && gen.idleParts.armR, q0 = gen.idleRestQ && gen.idleRestQ.armR;
+  if (A) gen.ordering = true;
+  const raise = (k) => A.quaternion.copy(q0).multiply(_qTmp.setFromEuler(_eTmp.set(2.3 * k, 0, 0)));
+  const ready = turn(gen, yaw, 0.14).then(() => {
+    sfx.play('order');
+    return A ? tween(0.24, (k) => raise(ease.out(k)), ease.out) : null;
+  });
+  const done = ready.then(async () => {
+    try {
+      if (!allPieces.has(gen) || !A) return;
+      for (let i = 0; i < 2; i++) await tween(0.17, (k) => A.quaternion.copy(q0).multiply(_qTmp.setFromEuler(_eTmp.set(2.3 - Math.sin(k * Math.PI) * 0.28, 0, Math.sin(k * Math.PI) * (i ? -0.55 : 0.55)))));
+      await tween(0.2, (k) => raise(1 - ease.in(k)));
+      A.quaternion.copy(q0);
+      await turn(gen, gen.baseYaw, 0.16);
+    } finally { if (A) { A.quaternion.copy(q0); gen.ordering = false; } }
+  });
+  return { ready, done };
+}
 
 async function killPiece(v, dir, strong = 1) {
   if (!v) return;
+  await braceStop(v); // the guard comes down a beat before the flinch, so the hit lands on a piece that was resisting
+  // flinch first: the victim takes the hit before it goes down, which reads as contact rather than a cut
+  const v0 = v.root.position.clone();
+  await tween(0.09, (k) => { v.holder.rotation.x = -0.22 * k; v.root.position.copy(v0).addScaledVector(dir, 0.05 * k); }, ease.out);
   const P = v.side > 0 ? PAL.red : PAL.black; const at = v.root.position.clone().add(new THREE.Vector3(0, 0.35, 0));
   FX.burst(at, [P.main, P.trim, P.dark, '#8d5c32', '#6c7078'], Math.round(18 * strong), 1.6 * strong, 2.2 * strong);
   FX.dust(v.root.position.clone(), 16, 0.7, '#cbb58a', 1.0);
+  // the victim's own cry: men scream, horses whinny, the elephant trumpets
+  const vt = Math.abs(v.type);
+  sfx.play('horn', 0.02); // the horn answers the drum on contact, so the kill lands on a charge cue
+  sfx.play(vt === 3 ? 'trumpet' : vt === 4 ? 'neigh' : 'scream', 0.03);
   sfx.play('fall', 0.05);
   const axis = new THREE.Vector3(-dir.z, 0, dir.x).normalize(); const q0 = v.root.quaternion.clone(); const y0 = v.root.position.y;
-  await tween(0.9, (k) => { const q = new THREE.Quaternion().setFromAxisAngle(axis, -ease.out(Math.min(1, k * 1.6)) * 1.45); v.root.quaternion.copy(q0).premultiply(q); v.root.position.y = y0 - Math.max(0, k - 0.4) * 0.5; v.root.position.addScaledVector(dir, 0.006); setFade(v, 1 - Math.max(0, (k - 0.35) / 0.65)); }, ease.linear);
-  removePiece(v);
+  const v1 = v.root.position.clone();
+  // topple and slide clear of the square (the attacker walks onto it), always toward the middle of the board so a
+  // piece killed on the rim doesn't end up half off the battlefield
+  const side = new THREE.Vector3(-dir.z, 0, dir.x).normalize();
+  const toward = new THREE.Vector3().subVectors(new THREE.Vector3(0, 0, 0), v1).setY(0);
+  const roll = side.dot(toward) < 0 ? -0.3 : 0.3;
+  await tween(0.9, (k) => {
+    const q = new THREE.Quaternion().setFromAxisAngle(axis, -ease.out(Math.min(1, k * 1.6)) * 1.5);
+    v.root.quaternion.copy(q0).premultiply(q);
+    v.root.position.copy(v1).addScaledVector(dir, 0.1 * k).addScaledVector(side, roll * ease.out(k));
+    v.root.position.y = y0 - Math.max(0, k - 0.55) * 0.16; // settles onto the sand, doesn't sink through it
+  }, ease.linear);
+  captureCineRelease(); // the loser is down: start handing the view back while the attacker takes the square
+  // blood: a pool on the square where it fell (so it reads as 血泊 under the body) plus a spray of the same colour
+  const big = { 1: 0.95, 2: 0.85, 3: 1.55, 4: 1.2, 5: 1.35, 6: 1.15, 7: 0.8 }[Math.abs(v.type)] || 1;
+  spawnBlood(v.root.position.clone(), big * 1.1); // the pool spread under the body itself
+  spawnBlood(v1.clone().addScaledVector(dir, -0.3), big * 0.65); // and a smaller one back on the square it was taken from
+  FX.burst(v1.clone().add(new THREE.Vector3(0, 0.2, 0)), ['#7a0d0d', '#5c0808', '#8f1414'], 14, 1.1, 1.4);
+  // the body stays: it is out of the game state, out of allPieces (no idle, no picking) but still in the scene,
+  // lying in its blood for a beat before it sinks away (the blood stays on the sand)
+  if (v.hit && v.hit.parent) v.hit.parent.remove(v.hit);
+  v.label.visible = false;
+  allPieces.delete(v); corpses.push(v);
+  sinkCorpse(v);
+}
+// lie in the pool for `delay` seconds, then fade out and leave the scene. Runs detached from the move chain, so a
+// capture doesn't stall the game for three seconds; abort safely if clearBodies() swept the body already.
+function sinkCorpse(v, delay = 2.4) {
+  (async () => {
+    await tween(delay, () => {});
+    if (!corpses.includes(v)) return;
+    await fadeOut(v, 0.9);
+    if (!corpses.includes(v)) return;
+    removePiece(v);
+    const i = corpses.indexOf(v); if (i >= 0) corpses.splice(i, 1);
+  })();
 }
 
 async function animateMove(m, info) {
@@ -260,7 +535,9 @@ async function animateMove(m, info) {
   if (!p) return;
   pieces[f] = null; pieces[t] = p; p.sq = t;
   p.articulate(true);
-  try { await animateMoveInner(p, victim, f, t); } finally { poseReset(p); p.holder.rotation.y = p.baseYaw; p.articulate(false); }
+  const ord = commandOrder(p);
+  try { if (ord) await ord.ready; await animateMoveInner(p, victim, f, t); } finally { poseReset(p); p.holder.rotation.y = p.baseYaw; p.articulate(false); if (victim && victim.brace) braceStop(victim); }
+  if (ord) ord.done.catch(() => {}); // the wave finishes on its own: the mover no longer waits for the ceremony's tail
 }
 async function animateMoveInner(p, victim, f, t) {
   const from = sqPos(f), to = sqPos(t), d = to.clone().sub(from), dist = d.length(), dir = d.clone().normalize();
@@ -273,55 +550,125 @@ async function animateMoveInner(p, victim, f, t) {
     return;
   }
   // ----- captures -----
+  // the camera goes in while the attacker closes the distance (started, not awaited: the piece must not wait
+  // for the rig), killPiece() brings it back out once the loser is on the sand
+  captureCineStart(from, to, dir, victim);
+  braceStart(victim, dir); // the loser squares up and braces while the attacker closes — not stood still waiting
+  sfx.play('horn'); sfx.play('drumcall', 0.05); // 号角 + 战鼓三通 ride under every capture, whatever the attacker is
   if (p.type === 6) { await trebuchetShot(p, victim, from, to, dir, dist, face); }
-  else if (p.type === 5) { // chariot charge & ram
+  else if (p.type === 5) { // chariot: ballista volley at range, then rolls onto the taken square
     await turn(p, face); sfx.play('roll'); sfx.play('hoof');
-    await travel(p, to.clone().addScaledVector(dir, -0.55), Math.max(0.35, dist * 0.12 + 0.2), { ease: ease.in });
-    sfx.play('crash'); sfx.play('clash'); shake = Math.max(shake, 0.12); emitEvent('impact');
-    const kill = killPiece(victim, dir, 1.2);
-    await travel(p, to, 0.25, { ease: ease.out }); await kill; await turn(p, fwd);
-  } else if (p.type === 4) { // cavalry leap
+    const bal = p.parts.ballista, b0 = bal ? bal.rotation.x : 0;
+    const wind = (a) => { if (bal) bal.rotation.x = b0 + a; };
+    await tween(0.2, (k) => { wind(0.16 * k); p.holder.position.z = 0.05 * k; }, ease.out); // draw back
+    const muzzle = new THREE.Vector3(), shots = [];
+    for (let i = 0; i < 3; i++) {
+      if (bal) { p.parts.ballista.updateMatrixWorld(true); bal.getWorldPosition(muzzle); } else p.holder.getWorldPosition(muzzle);
+      const from = muzzle.clone().addScaledVector(dir, 0.18); from.y += 0.16; // out past the parapet, off the rampart
+      const aim = to.clone().add(new THREE.Vector3((i - 1) * 0.05, 0.42 - i * 0.07, (i - 1) * 0.04));
+      sfx.play('arrow'); sfx.play('twang', 0); if (i === 0) emitEvent('projectile-mid'); // 嗖 + the bow's twang under it
+      shots.push(arrowShot(from, aim, 0.42 + from.distanceTo(aim) * 0.045));
+      await tween(0.09, (k) => wind(0.16 - 0.16 * k), ease.in);   // recoil snap of the bow arms
+      await tween(0.07, () => {});                                 // beats between bolts
+    }
+    await Promise.all(shots);
+    wind(0);
+    sfx.play('thrust'); sfx.play('clash'); sfx.play('drumhit'); shake = Math.max(shake, 0.05); emitEvent('impact');
+    FX.dust(to.clone().setY(heightAt(to.x, to.z) + 0.05), 12, 0.9);
+    const kill = killPiece(victim, dir, 1.0);
+    await travel(p, to, 0.32);
+    await kill; await turn(p, fwd);
+  } else if (p.type === 4) { // cavalry: gallop in, rear up, then cut down from the saddle
     await turn(p, face); sfx.play('hoof');
-    const mid = to.clone().addScaledVector(dir, -0.75);
-    await travel(p, mid, Math.max(0.3, (dist - 0.75) * 0.14 + 0.2));
+    const mid = to.clone().addScaledVector(dir, -1.0);
+    await travel(p, mid, Math.max(0.3, (dist - 1.0) * 0.13 + 0.2));
+    const A = p.parts.armR, W = p.parts.weapon, M = p.parts.mount;
+    const a0 = A ? A.rotation.x : 0, w0 = W ? W.rotation.x : 0;
+    const hi = () => { if (A) A.rotation.x = a0 - 1.75; if (W) W.rotation.x = w0 - 0.5; };
+    hi(); // sabre up out of the sheath while the horse closes the gap
     sfx.play('whoosh');
-    await travel(p, to, 0.45, { arc: 0.75, ease: ease.inOut });
-    sfx.play('clash'); FX.dust(to.clone(), 14, 0.8); shake = Math.max(shake, 0.08); emitEvent('impact');
-    await killPiece(victim, dir); await turn(p, fwd);
+    await travel(p, to.clone().addScaledVector(dir, -0.42), 0.34, { arc: 0.16 }); // last bound, front legs off the sand
+    if (M) M.rotation.x = -0.22; // horse reared for the stroke
+    await tween(0.16, (k) => { if (A) A.rotation.x = a0 - 1.75 + 2.9 * ease.out(k); if (W) W.rotation.x = w0 - 0.5 + 0.5 * k; }, ease.in);
+    sfx.play('clash'); sfx.play('thrust'); sfx.play('drumhit'); shake = Math.max(shake, 0.06);
+    FX.burst(to.clone().add(new THREE.Vector3(0, 0.4, 0)), ['#c9cfd8', '#8d949e'], 12, 1.2, 1.6);
+    emitEvent('impact');
+    const kill = killPiece(victim, dir, 1.05);
+    if (M) M.rotation.x = 0;
+    await tween(0.16, (k) => { if (A) A.rotation.x = a0 + 1.15 * (1 - k); if (W) W.rotation.x = w0; }, ease.out); // follow-through
+    await travel(p, to, 0.26); await kill;
+    await turn(p, fwd);
   } else if (p.type === 3) { // elephant stomp
     await turn(p, face); sfx.play('stomp');
     await travel(p, to.clone().addScaledVector(dir, -0.62), moveDur(p, dist - 0.62));
     const E = p.parts.ele; sfx.play('stomp');
     await tween(0.35, (k) => { E.rotation.x = 0.45 * k; E.position.y = 0.12 * k; }, ease.out);
     await tween(0.14, (k) => { E.rotation.x = 0.45 * (1 - k); E.position.y = 0.12 * (1 - k); }, ease.in);
-    sfx.play('crash'); FX.dust(to.clone(), 26, 1.2, '#c8b07e', 1.2); shake = Math.max(shake, 0.18); emitEvent('impact');
+    sfx.play('crash'); sfx.play('drumhit'); FX.dust(to.clone(), 26, 1.2, '#c8b07e', 1.2); shake = Math.max(shake, 0.18); emitEvent('impact');
     const kill = killPiece(victim, dir, 1.1);
     await travel(p, to, 0.45); await kill; await turn(p, fwd);
-  } else { // soldiers / guards / general strike
+  } else { // soldiers / guards / general: close in, then trade blows — the last one is the kill
     await turn(p, face); playMoveSound(p);
     await travel(p, to.clone().addScaledVector(dir, -0.5), moveDur(p, Math.max(0.2, dist - 0.5)));
-    const A = p.parts.armR, W = p.parts.weapon; const a0 = A.rotation.x;
-    if (p.type === 7) { // spear thrust
-      sfx.play('thrust');
-      await tween(0.16, (k) => { A.rotation.x = a0 - 1.2 * k; if (W) W.rotation.x = 0.35 + 1.2 * k; p.parts.upper.position.z = -0.05 * k; }, ease.out);
-      sfx.play('clash'); emitEvent('impact');
-      const kill = killPiece(victim, dir);
-      await tween(0.25, (k) => { A.rotation.x = a0 - 1.2 * (1 - k); if (W) W.rotation.x = 0.35 + 1.2 * (1 - k); p.parts.upper.position.z = -0.05 * (1 - k); });
-      await kill;
-    } else { // sword slash
-      await tween(0.18, (k) => { A.rotation.x = a0 - (2.6 + a0) * k; }, ease.out);
-      sfx.play('clash'); sfx.play('thrust');
-      await tween(0.14, (k) => { A.rotation.x = -2.6 + 2.9 * k; }, ease.in);
-      emitEvent('impact'); const kill = killPiece(victim, dir);
-      await tween(0.3, (k) => { A.rotation.x = 0.3 + (a0 - 0.3) * k; });
-      await kill;
+    const A = p.parts.armR, W = p.parts.weapon; const a0 = A ? A.rotation.x : 0, w0 = W ? W.rotation.x : 0;
+    const up = p.parts.upper, uz = up ? up.position.z : 0;
+    const rounds = p.type === 7 ? 3 : p.type === 2 ? 2 : 1; // 兵/卒 3 exchanges, 仕/士 2, 将/帅 one clean stroke
+    for (let i = 0; i < rounds; i++) {
+      const last = i === rounds - 1;
+      if (p.type === 7) { // spear: draw back, lunge; each parried lunge is answered a beat later
+        sfx.play('thrust');
+        await tween(0.1, (k) => { if (A) A.rotation.x = a0 - 1.2 * k; if (W) W.rotation.x = w0 - 1.2 * k; if (up) up.position.z = uz - 0.05 * k; }, ease.out);
+        await tween(0.09, (k) => { if (A) A.rotation.x = a0 - 1.2 + 1.45 * k; if (W) W.rotation.x = w0 - 1.2 + 1.45 * k; if (up) up.position.z = uz - 0.05 + 0.11 * k; }, ease.in);
+      } else { // sword: wind up over the shoulder, cut down
+        await tween(0.12, (k) => { if (A) A.rotation.x = a0 - (2.6 + a0) * k; }, ease.out);
+        await tween(0.1, (k) => { if (A) A.rotation.x = -2.6 + 2.9 * k; }, ease.in);
+      }
+      if (last) {
+        sfx.play('clash'); sfx.play('thrust'); sfx.play('drumhit'); shake = Math.max(shake, 0.04);
+        FX.burst(to.clone().add(new THREE.Vector3(0, 0.32, 0)), ['#c9cfd8', '#8d949e', '#7a0d0d'], 10, 1.0, 1.3);
+        emitEvent('impact');
+        const kill = killPiece(victim, dir);
+        await tween(0.2, (k) => { if (A) A.rotation.x = a0 - (1 - k) * 0.9; if (W) W.rotation.x = w0 + (1 - k) * 0.9; if (up) up.position.z = uz - (1 - k) * 0.06; }, ease.out);
+        await kill;
+      } else { // a parried blow: steel on steel, then reset for the next exchange
+        sfx.play('clash'); FX.burst(to.clone().add(new THREE.Vector3(0, 0.35, 0)), ['#e6eaf0', '#b9c0ca'], 8, 0.9, 1.4);
+        await tween(0.13, (k) => { if (A) A.rotation.x = a0 - (1 - k) * 0.55; if (W) W.rotation.x = w0; if (up) up.position.z = uz - (1 - k) * 0.05; }, ease.out);
+        await tween(0.05, () => {});
+      }
     }
+    if (A) A.rotation.x = a0; if (W) W.rotation.x = w0; if (up) up.position.z = uz;
     await travel(p, to, 0.3); await turn(p, fwd);
   }
   sfx.play('drum');
 }
 
 const projectile = (() => { const g = new THREE.Group(); const m = new THREE.Mesh(new THREE.DodecahedronGeometry(0.12, 0), new THREE.MeshToonMaterial({ color: '#8f8a80', gradientMap: MAT.toon.gradientMap, emissive: new THREE.Color('#ff5a10'), emissiveIntensity: 0.0 })); m.castShadow = true; const o = new THREE.Mesh(new THREE.DodecahedronGeometry(0.14, 0), MAT.outline); const fire = new THREE.Mesh(new THREE.SphereGeometry(0.15, 10, 8), new THREE.MeshBasicMaterial({ color: new THREE.Color(3.5, 1.2, 0.25), transparent: true, opacity: 0.55, depthWrite: false, blending: THREE.AdditiveBlending })); fire.userData.fire = true; g.add(m, o, fire); g.visible = false; scene.add(g); return g; })();
+
+// ---------- bolts (车 fires the ballista instead of ramming) ----------
+// small pooled arrow meshes flying +Z, oriented by lookAt(); no outline hull (they are 3 cm wide on screen)
+const arrowProto = (() => {
+  const shaft = new THREE.CylinderGeometry(0.007, 0.007, 0.36, 5); shaft.rotateX(Math.PI / 2);
+  const head = new THREE.ConeGeometry(0.019, 0.07, 4); head.rotateX(Math.PI / 2); head.translate(0, 0, 0.215);
+  const fl = new THREE.BoxGeometry(0.002, 0.016, 0.07);
+  const mat = new THREE.MeshToonMaterial({ color: '#8d6a3e', gradientMap: MAT.toon.gradientMap });
+  const steel = new THREE.MeshToonMaterial({ color: '#b8bcc4', gradientMap: MAT.toon.gradientMap });
+  const fletch = new THREE.MeshToonMaterial({ color: '#c0532c', gradientMap: MAT.toon.gradientMap });
+  const g = new THREE.Group();
+  const s = new THREE.Mesh(shaft, mat), h = new THREE.Mesh(head, steel), f1 = new THREE.Mesh(fl, fletch), f2 = new THREE.Mesh(fl, fletch);
+  f1.position.set(0, 0.012, -0.15); f2.position.set(0, -0.012, -0.15); f2.rotation.z = Math.PI / 2;
+  s.castShadow = true; g.add(s, h, f1, f2); g.visible = false; scene.add(g); return g;
+})();
+const arrows = [];
+function arrowShot(a, b, dur) {
+  let ar = arrows.find((x) => !x.userData.busy);
+  if (!ar) { ar = arrowProto.clone(true); ar.visible = false; scene.add(ar); arrows.push(ar); }
+  ar.userData.busy = true; ar.visible = true; ar.position.copy(a);
+  const apex = 0.06 + a.distanceTo(b) * 0.05, d = new THREE.Vector3();
+  return tween(dur, (k) => {
+    ar.position.lerpVectors(a, b, k); ar.position.y = a.y + (b.y - a.y) * k + 4 * apex * k * (1 - k);
+    d.copy(b).sub(ar.position); ar.lookAt(ar.position.clone().add(d.normalize()));
+  }, ease.linear).then(() => { ar.visible = false; ar.userData.busy = false; });
+}
 async function trebuchetShot(p, victim, from, to, dir, dist, face) {
   const P = p.parts, arm = P.arm, cw = P.cw, sling = P.sling; const r0 = arm.rotation.x;
   await turn(p, face, 0.3);
@@ -402,7 +749,7 @@ function select(sq) {
   let a = 0, b = 0; const d = new THREE.Object3D();
   for (const m of game.targets) { const t = mvTo(m), w = sqPos(t); d.position.set(w.x, heightAt(w.x, w.z) + 0.085, w.z); d.updateMatrix(); if (game.pos.board[t]) hintCap.setMatrixAt(b++, d.matrix); else hintMove.setMatrixAt(a++, d.matrix); }
   hintMove.count = a; hintCap.count = b; hintMove.instanceMatrix.needsUpdate = hintCap.instanceMatrix.needsUpdate = true;
-  sfx.play('select');
+  if (p) sfx.ackFor(p.type); else sfx.play('select'); // picking a piece: it answers with its own line (步兵在 / 骑兵在 …)
 }
 function updateLastMove() {
   const h = game.pos.hist[game.pos.hist.length - 1];
@@ -546,21 +893,87 @@ function boardFitDistance(polar) {
   return Math.max((depth * vPad) / (2 * t), (width * hudPad) / (2 * t * aspect)) * (polar < 0.1 ? 1.0 : 1.02);
 }
 function camGoal() {
+  // NOTE: the valley ring is deliberately outside the default framing — at 0.8 rad the top of frame still sits 25°
+  // below the horizon, so standing off any lower would only shrink the board. Orbit down instead (maxPolarAngle 1.32,
+  // ≈14° above the plain) and the mountain ring comes into view; the capture cinematic also shoots below it.
   const polar = view.mode2d ? 0.0001 : camera.aspect < 0.8 ? 0.38 : 0.8, az = view.side > 0 ? 0 : Math.PI;
   const dist = boardFitDistance(polar); const tgt = new THREE.Vector3(0, 0, view.mode2d ? 0.15 * view.side : 0.55 * view.side);
   const pos = new THREE.Vector3(Math.sin(az) * Math.sin(polar) * dist, Math.cos(polar) * dist, Math.cos(az) * Math.sin(polar) * dist).add(tgt);
   return { pos, tgt };
 }
 function animateCamera(pos, tgt, dur = 1.0) {
+  captureCineAbort(); // any deliberate camera move (new game, victory, resize) takes the view back from a capture shot
   const p0 = camera.position.clone(), t0 = controls.target.clone(); const id = {}; camAnim = id;
   // interpolate in spherical coordinates around the target for a smooth swing
   const s0 = new THREE.Spherical().setFromVector3(p0.clone().sub(t0)), s1 = new THREE.Spherical().setFromVector3(pos.clone().sub(tgt));
   const dTheta = angDiff(s0.theta, s1.theta);
   return tween(dur, (k) => { if (camAnim !== id) return; const tg = t0.clone().lerp(tgt, k); const s = new THREE.Spherical(s0.radius + (s1.radius - s0.radius) * k, s0.phi + (s1.phi - s0.phi) * k, s0.theta + dTheta * k); camera.position.setFromSpherical(s).add(tg); controls.target.copy(tg); });
 }
+// ---------- capture cinematic ----------
+// The board is read from ~13 units out, where a capture is two centimetres of spear-work. So on every capture the
+// rig swings to a side-on near shot of the clash and drifts in while the blows land; killPiece() releases it the
+// moment the loser hits the sand and the rig slides back to exactly the pose the player had, so the board never
+// moves under their hand. Nothing here runs in 2D mode.
+const CINE = { r: 2.15, shrink: 0.88, phi: 1.15, phiEnd: 1.09, lookY: 0.3, enter: 0.5, hold: 4.0, back: 0.9, drift: 0.13 };
+let cine = null;
+function captureCineStart(from, to, dir, victim) {
+  if (MODE2D || !to || !from) return;
+  captureCineAbort(); // a capture that interrupts another capture starts from wherever the rig happens to be
+  const pose0 = { pos: camera.position.clone(), tgt: controls.target.clone() }, min0 = controls.minDistance;
+  // the loser's own size sets the framing: a 兵 is ~0.55 tall and fills a 2.15 shot, a 马 with its rider is twice
+  // that and gets its head cut off at the same distance, so radius and aim height follow its bounding box
+  let h = 0.55;
+  if (victim && victim.stat) {
+    const bb = new THREE.Box3().setFromObject(victim.stat);
+    if (isFinite(bb.max.y) && isFinite(bb.min.y)) h = Math.max(0.3, bb.max.y - Math.min(0, bb.min.y));
+  }
+  const R = Math.max(CINE.r, h * 2.3), lookY = Math.max(CINE.lookY, h * 0.46);
+  // frame the victim's square, biased slightly toward the attacker so both fighters sit in the middle of the shot.
+  // The bias is capped in board units: on a long-range capture (车 cross-board, 炮) 20% of the distance would put the
+  // focus a metre and a half short of the victim and the shot would frame empty sand
+  const focus = to.clone().addScaledVector(dir, -Math.min(0.25, 0.2 * from.distanceTo(to))); focus.y = lookY;
+  const axis = Math.atan2(dir.x, dir.z), s0 = new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
+  // side-on to the charge (perpendicular to the attack axis), on whichever side needs the shorter swing — a
+  // head-on shot hides the weapon behind the body, and crossing the board would read as a camera wipe
+  const perpA = axis + Math.PI / 2, perpB = axis - Math.PI / 2;
+  const theta = Math.abs(angDiff(s0.theta, perpA)) <= Math.abs(angDiff(s0.theta, perpB)) ? perpA : perpB;
+  const me = { phase: 'in', pose0, min0, rEnd: R * CINE.shrink }; cine = me;
+  controls.autoRotate = false; controls.enabled = false;
+  controls.minDistance = 0.9; // update() clamps the radius to minDistance, so it has to let us in close
+  const t0 = controls.target.clone(), dTheta = angDiff(s0.theta, theta);
+  const sAt = (k) => new THREE.Spherical(s0.radius + (R - s0.radius) * k, s0.phi + (CINE.phi - s0.phi) * k, s0.theta + dTheta * k);
+  const apply = (s, tg) => { camera.position.setFromSpherical(s).add(tg); controls.target.copy(tg); };
+  tween(CINE.enter, (k) => { if (cine !== me) return; apply(sAt(k), t0.clone().lerp(focus, ease.out(k))); }, ease.linear).then(() => {
+    if (cine !== me) return;
+    me.phase = 'hold';
+    const s1 = sAt(1);
+    tween(CINE.hold, (k) => {
+      if (cine !== me) return;
+      // slow push-in plus a lazy arc: the shot never sits still while steel is ringing
+      apply(new THREE.Spherical(s1.radius + (me.rEnd - s1.radius) * k, s1.phi + (CINE.phiEnd - s1.phi) * k, s1.theta + CINE.drift * k), focus.clone());
+    }, ease.linear);
+  });
+}
+function captureCineRelease() {
+  const me = cine; if (!me || me.phase === 'back') return;
+  const back = { phase: 'back', pose0: me.pose0, min0: me.min0 }; cine = back;
+  const p0 = camera.position.clone(), t0 = controls.target.clone();
+  const s0 = new THREE.Spherical().setFromVector3(p0.clone().sub(t0)), s1 = new THREE.Spherical().setFromVector3(me.pose0.pos.clone().sub(me.pose0.tgt));
+  const dTheta = angDiff(s0.theta, s1.theta);
+  tween(CINE.back, (k) => {
+    if (cine !== back) return;
+    const tg = t0.clone().lerp(me.pose0.tgt, k);
+    camera.position.setFromSpherical(new THREE.Spherical(s0.radius + (s1.radius - s0.radius) * k, s0.phi + (s1.phi - s0.phi) * k, s0.theta + dTheta * k)).add(tg);
+    controls.target.copy(tg);
+  }, ease.inOut).then(() => { if (cine === back) captureCineAbort(); });
+}
+function captureCineAbort() {
+  if (!cine) return;
+  controls.minDistance = cine.min0 != null ? cine.min0 : 6;
+  controls.enabled = true; cine = null;
+}
 function orientCamera(instant, keep) {
   const want = desiredViewSide(); const changed = want !== view.side; view.side = want;
-  for (const p of allPieces) p.disc.rotation.y = view.side > 0 ? 0 : Math.PI;
   if (field) field.riverText.rotation.z = view.side > 0 ? 0 : Math.PI;
   if (keep && !changed) return;
   controls.autoRotate = false;
@@ -838,6 +1251,48 @@ function simStep(dt) {
   field.water.uniforms.uTime.value = t;
   for (const f of field.flags) updateFlag(f, t, 1);
   for (const p of allPieces) for (const f of p.flags) updateFlag(f, t + p.idle, 0.8);
+  // idle life: the merged idle copy breathes, shifts its weight and scans the board, so parked pieces stop
+  // reading as frozen props. Everything rides `stat`; the head is a separate child mesh, so it turns on its neck.
+  // Amplitudes are tuned to be *readable at the default camera* (a piece is ~0.5 units tall, the camera ~10 away):
+  // a few millimetres of bob was invisible, so the body now leans and rolls on its own rhythm instead.
+  for (const p of allPieces) {
+    if (p.brace) bracePose(p);   // the victim's guard, written over the rest pose every frame until the blow lands
+    if (p.stat.visible && !p.brace) { // a braced victim is posed by bracePose(), not the idle
+    const ph = p.idle, br = Math.sin(t * 1.35 + ph), sway = Math.sin(t * 0.37 + ph * 1.7), slow = Math.sin(t * 0.17 + ph * 0.6);
+    const amp = p.type === 1 ? 0.4 : 1; // the general stands on a wooden platform: it must not look like the stand slides
+    p.stat.position.y = br * 0.017 * amp + (1 + slow) * 0.006 * amp;
+    p.stat.position.x = sway * 0.03 * amp + slow * 0.01 * amp;
+    p.stat.position.z = Math.sin(t * 0.29 + ph) * 0.013 * amp;
+    p.stat.rotation.z = sway * 0.055 * amp;              // weight rolls from foot to foot
+    p.stat.rotation.x = slow * 0.02 * amp;               // and leans in and out of the board
+    p.stat.rotation.y = Math.sin(t * 0.24 + ph) * 0.05 * amp;
+    if (p.head && p.headRestQ) {
+      // glance: every piece has its own 7–10 s cycle, holds still for most of it, then flicks its gaze one way
+      // and, on the next cycle, the other — plus a slow scan that never stops
+      const per = 7.3 + (ph % 2.9), u = t / per + ph * 0.37, cyc = Math.floor(u), f = u - cyc;
+      const dir = (cyc % 2) ? 1 : -1;
+      const win = f > 0.5 && f < 0.86 ? Math.sin(((f - 0.5) / 0.36) * Math.PI) : 0;
+      const yaw = sway * 0.09 + dir * win * 0.5 + Math.sin(t * 0.31 + ph) * 0.09;
+      const pitch = -br * 0.03 - win * 0.14 + Math.sin(t * 2.6 + ph) * 0.03;
+      p.head.quaternion.copy(p.headRestQ).multiply(_qTmp.setFromEuler(_eTmp.set(pitch, yaw, sway * 0.06)));
+    }
+    // other idle pivots, so every piece type is alive while parked: a horse's neck drops and lifts, an elephant's
+    // trunk curls, the tower archer scans, the trebuchet arm rocks on its axle, the general's token arm breathes,
+    // the 兵/卒 pike and the 仕/士 blade sway at the tip
+    if (p.idleParts && !p.ordering) for (const n in p.idleParts) {
+      if (n === 'head') continue;
+      const g = p.idleParts[n], q0 = p.idleRestQ && p.idleRestQ[n]; if (!q0) continue;
+      let pt = 0, yw = 0, rl = 0;
+      if (n === 'neck') { pt = Math.sin(t * 1.05 + ph) * 0.12 + Math.sin(t * 0.31 + ph) * 0.05; yw = Math.sin(t * 0.23 + ph * 3.1) * 0.16; }
+      else if (n === 'trunk') { pt = Math.sin(t * 0.85 + ph) * 0.16; rl = Math.sin(t * 1.5 + ph * 2) * 0.2; }
+      else if (n === 'archer') { yw = Math.sin(t * 0.36 + ph * 2) * 0.6; pt = Math.sin(t * 0.6 + ph) * 0.05; }
+      else if (n === 'arm') { pt = Math.sin(t * 0.5 + ph) * 0.05; }
+      else if (n === 'armR') { pt = Math.sin(t * 0.5 + ph) * 0.1; rl = Math.sin(t * 0.37 + ph) * 0.07; }
+      else if (n === 'weapon') { pt = Math.sin(t * 0.44 + ph * 1.3) * 0.055; rl = Math.sin(t * 0.33 + ph) * 0.05; } // pike / sword tip
+      g.quaternion.copy(q0).multiply(_qTmp.setFromEuler(_eTmp.set(pt, yw, rl)));
+    }
+  }
+  }
   for (const fl of field.flames) { fl.scale.set(1 + Math.sin(t * 13 + fl.position.x) * 0.08, 1 + Math.sin(t * 17 + fl.position.z) * 0.18, 1 + Math.cos(t * 11) * 0.08); }
   const pf = PRESETS[view.light].fire; field.lights.forEach((l, i) => (l.intensity = view.sketch ? 0 : pf * (0.85 + Math.sin(t * 9 + i * 2) * 0.1 + Math.sin(t * 23 + i) * 0.05)));
   checkLight.intensity = checkGlow.visible && !view.sketch ? 4 + Math.sin(t * 6) * 2 : 0;
@@ -876,18 +1331,30 @@ setNetStatus(game.net ? game.net.state || 'connecting' : 'closed', game.net ? ga
 // leave cleanly (relay: bye + clear retained presence) so the other side notices at once; bfcache restores reload
 addEventListener('pagehide', () => { if (game.net) try { game.net.close(); } catch (e) { } });
 addEventListener('pageshow', (e) => { if (e.persisted && game.mode === 'online') location.reload(); });
+// 战场底噪: no background music (it read as a loop), just an occasional horn or drum call from the valley.
+// Browsers only allow audio after a gesture, so the ambience starts on the first tap/keypress anywhere on the page.
+const kickAudio = () => { if (sfx.muted) return; sfx.ensure(); sfx.startAmbience(); };
+addEventListener('pointerdown', kickAudio, { once: true });
+addEventListener('keydown', kickAudio, { once: true });
 frame();
 $('#loading').classList.add('done');
 if (MODE2D) setTimeout(() => toast('当前设备不支持 3D，已切换到 2D 棋盘', 4500), 300);
 
 // test / debug hooks
 window.__xq = {
-  game, view, events, THREE, scene, camera, controls, mode2d: MODE2D, board2d, fallbackReason,
+  game, view, events, THREE, scene, camera, controls, mode2d: MODE2D, board2d, fallbackReason, sfx,
   screenOf: (iccs) => { const sq = Position.parseIccs(iccs + 'a0') / 90 | 0; if (MODE2D) return board2d.screenOf(sq); return null; },
   get timeScale() { return timeScale; }, set timeScale(v) { timeScale = v; },
   play: (iccs) => submitMove(Position.parseIccs(iccs), 'local'),
   load: (s) => loadString(s), sketch: (on) => { view.sketch = on; applyLight(); }, light: (n) => { view.light = n; view.sketch = false; applyLight(); },
   set2D, closeMenu, openMenu, select: (iccs) => select(Position.parseIccs(iccs + 'a0') / 90 | 0), newGame, startOnline, createRoom, joinRoom,
   idle: () => game.chain, fps: () => window.__fps,
+  cine: () => (cine ? cine.phase : null),
+  braced: () => [...allPieces].filter((p) => p.brace).map((p) => ({ type: p.type, hz: +p.holder.position.z.toFixed(3), yaw: +p.holder.rotation.y.toFixed(3) })),
+  // debug: drop a piece straight into its guard without running a capture, so the brace can be inspected per type
+  braceTest: (type, side) => { const p = [...allPieces].find((q) => q.type === type && q.side === side); if (!p) return false; braceStart(p, new THREE.Vector3(0, 0, -1)); return true; },
+  camPose: () => ({ pos: camera.position.toArray().map((n) => +n.toFixed(3)), tgt: controls.target.toArray().map((n) => +n.toFixed(3)), r: +camera.position.distanceTo(controls.target).toFixed(3) }),
+  arrows: () => arrows.map((a) => ({ busy: !!a.userData.busy, vis: a.visible, p: a.position.toArray().map((n) => +n.toFixed(2)) })),
   advance: (sec, h = 1 / 60) => { for (let x = 0; x < sec; x += h) simStep(h); },
+  render: () => { if (MODE2D) return board2d.draw(simTime); composer.render(); }, // headless/background tabs don't tick rAF
 };
